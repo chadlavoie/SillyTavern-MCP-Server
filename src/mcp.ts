@@ -1,11 +1,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { Router, Response, json } from 'express';
+import type { Router, Response } from 'express';
+import { json } from 'body-parser';
 import { sync as writeFileAtomicSync } from 'write-file-atomic';
 import { McpClient, Implementation, McpError, ErrorCode } from './McpClient';
 import { UserDirectoryList, Request } from './types';
 
-// Extend the Express Request type to include user property
+import { Generations, validList } from './permissions';
 
 export const jsonParser = json({ limit: '200mb' });
 
@@ -18,6 +19,7 @@ interface McpServerEntry {
   type: string;
   url?: string;
   headers?: Record<string, string>;
+  allowedCharacters?: string[];
 }
 
 interface McpServerDictionary {
@@ -27,8 +29,16 @@ interface McpServerDictionary {
   cachedTools: Record<string, any[]>; // Map of server names to their cached tool data
 }
 
-// Map to store MCP clients
-const mcpClients: Map<string, McpClient> = new Map();
+// Server names are local to each SillyTavern account.
+class Account {
+  clients = new Map<string, McpClient>();
+  generations = new Generations();
+}
+const accounts = new Map<string, Account>();
+function account(directories: UserDirectoryList): Account {
+  if (!accounts.has(directories.root)) accounts.set(directories.root, new Account());
+  return accounts.get(directories.root)!;
+}
 
 export const MCP_SETTINGS_FILE = 'mcp_settings.json';
 
@@ -86,7 +96,8 @@ function createClientInfo(serverName: string): Implementation {
 /**
  * Starts an MCP server process and connects to it using JSON-RPC
  */
-async function startMcpServer(serverName: string, config: McpServerEntry) {
+async function startMcpServer(serverName: string, config: McpServerEntry, directories: UserDirectoryList) {
+  const mcpClients = account(directories).clients;
   if (mcpClients.has(serverName)) {
     console.warn(`[MCP] Server "${serverName}" is already running`);
     return;
@@ -166,12 +177,13 @@ async function reloadToolCache(
   settings: McpServerDictionary,
   directories: UserDirectoryList,
 ): Promise<{ tools: any[]; error?: any }> {
+  const mcpClients = account(directories).clients;
   const wasRunning = mcpClients.has(serverName);
 
   try {
     if (!mcpClients.has(serverName)) {
       // Try to start server temporarily
-      await startMcpServer(serverName, settings.mcpServers[serverName]);
+      await startMcpServer(serverName, settings.mcpServers[serverName], directories);
     }
 
     const client = mcpClients.get(serverName);
@@ -180,12 +192,16 @@ async function reloadToolCache(
     const tools = await client?.listTools();
 
     // Cache tools
-    settings.cachedTools[serverName] = tools?.tools || [];
-    writeMcpSettings(directories, settings);
+    // Discovery can take seconds. Never overwrite a concurrent permission edit.
+    const current = readMcpSettings(directories);
+    if (Object.hasOwn(current.mcpServers, serverName)) {
+      current.cachedTools[serverName] = tools?.tools || [];
+      writeMcpSettings(directories, current);
+    }
 
     if (!wasRunning) {
       // Stop the server if we started it temporarily
-      await stopMcpServer(serverName);
+      await stopMcpServer(serverName, directories);
     }
 
     return { tools: tools?.tools || [] };
@@ -193,7 +209,7 @@ async function reloadToolCache(
     try {
       if (!wasRunning && mcpClients.has(serverName)) {
         // Stop the server if we started it temporarily
-        await stopMcpServer(serverName);
+        await stopMcpServer(serverName, directories);
       }
     } catch (error) {
       // Ignore error during cleanup
@@ -207,30 +223,67 @@ async function reloadToolCache(
 /**
  * Stops an MCP server process
  */
-async function stopMcpServer(serverName: string) {
+async function stopMcpServer(serverName: string, directories: UserDirectoryList) {
+  const { clients: mcpClients, generations } = account(directories);
+  generations.revoke(serverName);
   if (!mcpClients.has(serverName)) {
     console.warn(`[MCP] Server "${serverName}" is not running`);
     return;
   }
 
   const client = mcpClients.get(serverName);
-  await client?.close();
   mcpClients.delete(serverName);
+  await client?.close();
   console.log(`[MCP] Disconnected from server "${serverName}"`);
 }
 
 export async function mcpInit(router: Router): Promise<void> {
+  router.post('/generations', jsonParser, (req, res) => {
+    const dirs = (req as Request & typeof req).user.directories;
+    const grant = account(dirs).generations.begin(dirs, readMcpSettings(dirs), req.body);
+    if (!grant) {
+      res.status(403).json({ error: 'A solo chat with an existing character is required' });
+      return;
+    }
+    res.json(grant);
+  });
+
+  router.post('/generations/end', jsonParser, (req, res) => {
+    account((req as Request & typeof req).user.directories).generations.end(req.body?.token);
+    res.sendStatus(204);
+  });
+
+  router.post('/servers/:name/characters', jsonParser, (req, res) => {
+    const dirs = (req as Request & typeof req).user.directories;
+    const settings = readMcpSettings(dirs);
+    const name = req.params.name;
+    const list = req.body?.allowedCharacters;
+    if (!Object.hasOwn(settings.mcpServers, name)) {
+      res.status(404).json({ error: 'Server not found' });
+      return;
+    }
+    if (!validList(list)) {
+      res.status(400).json({ error: 'Expected a list of character PNG filenames' });
+      return;
+    }
+    settings.mcpServers[name].allowedCharacters = [...new Set(list)];
+    writeMcpSettings(dirs, settings);
+    account(dirs).generations.revoke(name);
+    res.json({ allowedCharacters: settings.mcpServers[name].allowedCharacters });
+  });
+
   // Get all MCP servers
   // @ts-ignore
   router.get('/servers', (request: Request, response: Response) => {
     try {
       const settings = readMcpSettings(request.user.directories);
       const servers = Object.entries(settings.mcpServers || {}).map(([name, config]) => {
-        const client = mcpClients.get(name);
+        const client = account(request.user.directories).clients.get(name);
         return {
           name,
-          isRunning: mcpClients.has(name),
+          isRunning: account(request.user.directories).clients.has(name),
           config: {
+            allowedCharacters: validList(config.allowedCharacters) ? config.allowedCharacters : [],
             command: config.command,
             args: config.args,
             // Don't send environment variables for security
@@ -263,6 +316,9 @@ export async function mcpInit(router: Router): Promise<void> {
         return response.status(400).json({ error: 'Server configuration is required' });
       }
 
+      if (config.allowedCharacters !== undefined && !validList(config.allowedCharacters)) {
+        return response.status(400).json({ error: 'Expected a list of character PNG filenames' });
+      }
       // Validate based on transport type
       const transportType = config.type || 'stdio';
       if (transportType === 'stdio') {
@@ -288,7 +344,7 @@ export async function mcpInit(router: Router): Promise<void> {
       }
 
       if (settings.mcpServers[name]) {
-        response.status(409).json({ error: `Server "${name}" already exists` });
+        return response.status(409).json({ error: `Server "${name}" already exists` });
       }
 
       settings.mcpServers[name] = config;
@@ -307,8 +363,8 @@ export async function mcpInit(router: Router): Promise<void> {
     try {
       const { name } = request.params;
 
-      if (mcpClients.has(name)) {
-        stopMcpServer(name);
+      if (account(request.user.directories).clients.has(name)) {
+        stopMcpServer(name, request.user.directories);
       }
 
       const settings = readMcpSettings(request.user.directories);
@@ -342,6 +398,7 @@ export async function mcpInit(router: Router): Promise<void> {
       const settings = readMcpSettings(request.user.directories);
 
       // Update disabled servers
+      for (const name of disabledServers) account(request.user.directories).generations.revoke(name);
       settings.disabledServers = disabledServers;
       writeMcpSettings(request.user.directories, settings);
 
@@ -371,7 +428,7 @@ export async function mcpInit(router: Router): Promise<void> {
 
       const config = settings.mcpServers[name];
 
-      await startMcpServer(name, config);
+      await startMcpServer(name, config, request.user.directories);
       response.json({});
     } catch (error: any) {
       console.error('[MCP] Error starting server:', error);
@@ -385,11 +442,11 @@ export async function mcpInit(router: Router): Promise<void> {
     try {
       const { name } = request.params;
 
-      if (!mcpClients.has(name)) {
+      if (!account(request.user.directories).clients.has(name)) {
         return response.status(400).json({ error: 'Server is not running' });
       }
 
-      await stopMcpServer(name);
+      await stopMcpServer(name, request.user.directories);
       response.json({});
     } catch (error: any) {
       console.error('[MCP] Error stopping server:', error);
@@ -496,7 +553,7 @@ export async function mcpInit(router: Router): Promise<void> {
       const { name } = request.params;
       const { toolName, arguments: toolArgs } = request.body;
 
-      if (!mcpClients.has(name)) {
+      if (!account(request.user.directories).clients.has(name)) {
         return response.status(400).json({ error: 'Server is not running' });
       }
 
@@ -508,15 +565,18 @@ export async function mcpInit(router: Router): Promise<void> {
         return response.status(400).json({ error: 'Tool arguments must be an object' });
       }
 
-      // Check if the tool is enabled
-      const settings = readMcpSettings(request.user.directories);
+      const dirs = request.user.directories;
+      const settings = readMcpSettings(dirs);
+      if (!account(dirs).generations.allows(dirs, settings, name, request.body.generation)) {
+        return response.status(403).json({ error: 'Character access denied or generation expired' });
+      }
       const disabledTools = settings.disabledTools[name] || [];
 
       if (disabledTools.includes(toolName)) {
         return response.status(403).json({ error: 'This tool is disabled' });
       }
 
-      const client = mcpClients.get(name);
+      const client = account(request.user.directories).clients.get(name);
       const tool = settings.cachedTools[name]?.find((t) => t.name === toolName);
 
       if (!tool) {
@@ -524,7 +584,7 @@ export async function mcpInit(router: Router): Promise<void> {
       }
 
       const schema = tool.inputSchema;
-      console.log(`[MCP] Calling tool "${toolName}" on server "${name}" with arguments:`, toolArgs);
+      console.log(`[MCP] Calling tool "${toolName}" on server "${name}"`);
 
       try {
         const result = await client?.callTool(

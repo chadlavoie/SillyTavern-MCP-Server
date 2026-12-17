@@ -28,7 +28,7 @@ const serverConfig = {
             extractComments: false,
         })],
     },
-    plugins: [],
+    plugins: [new (require('webpack').optimize.LimitChunkCountPlugin)({ maxChunks: 1 })],
 };
 
 module.exports = [serverConfig];
